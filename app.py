@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 import evidence_board
 import features
-from refiner_agent import refine
+from refiner_agent import fallback, refine
 from research_manager import ResearchManager, Update
 from search_agent import pack_sources
 from styles import CSS, EXAMPLES, HEAD, HEADER_HTML, REMINDER_HTML
@@ -104,12 +104,13 @@ async def run(query: str, history: list[str]):
     pill, article = status_pill(u), INTRO.sub("", u.report)
     if u.data is None and manager.batches:
         sources, _ = pack_sources(manager.batches, 8000)
-        u.status = "The writer is unavailable, so here is the evidence itself"
-        u.kind = "done"
+        u.status = "Showing the evidence board"
+        u.kind = "error"
         yield frame(f"{status_pill(u)}\n\n{quote(manager.quick.split())}"
                     f"{evidence_board.board(query, sources)}")
         return
     if u.data is None:
+        u.status, u.kind = "We couldn't complete this research", "error"
         yield frame(f"{pill}\n\n{quote(manager.quick.split())}{article}")
         return
     export = features.link_citations(u.data.markdown_report)
@@ -143,6 +144,17 @@ async def suggest(query: str, history: list[str]):
     note = "\n\n".join(lines)
     return (gr.update(visible=True), note, r.refined_query,
             gr.update(choices=r.suggestions, value=None))
+
+
+def recover(query: str, article: str):
+    """After a failed run: small popup, then offer other ways to ask. No model call."""
+    if 'class="dr-status dr-status-error"' not in (article or ""):
+        return (gr.skip(),) * 4
+    board = 'class="dr-ev"' in article
+    gr.Warning("Looks like we ran into a problem. " +
+               ("Showing the evidence board." if board else "Try one of these instead."), duration=6)
+    return (gr.update(visible=True), "You might wanna try:", query,
+            gr.update(choices=fallback(query).suggestions, value=None))
 
 
 def send(address, report):
@@ -204,7 +216,8 @@ with gr.Blocks(title="Deep Research") as ui:
     gr.on([run_button.click, query_box.submit], lambda: gr.update(visible=False), outputs=panel)
     gr.on([run_button.click, query_box.submit], run, [query_box, history],
           [report, finished, cards, signup, email_status, export_box, download, history],
-          show_progress="hidden", concurrency_limit=2)
+          show_progress="hidden", concurrency_limit=2
+          ).then(recover, [query_box, report], [panel, note, suggestion, choices], show_progress="hidden")
     email.click(send, [address, finished], email_status)
     address.submit(send, [address, finished], email_status)
     no.click(lambda: "Not sent. The article stays on this page.", outputs=email_status)
