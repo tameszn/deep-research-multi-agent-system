@@ -1,147 +1,195 @@
 import asyncio
 import html
 import logging
+import re
+import tempfile
 
 import gradio as gr
 from dotenv import load_dotenv
 
-from email_agent import USE_EMAIL
-from messenger import EMAIL_ADDRESS
+import features
+from refiner_agent import refine
 from research_manager import ResearchManager, Update
 from styles import CSS, EXAMPLES, HEAD, HEADER_HTML, REMINDER_HTML
-from writer_agent import ReportData
 
 load_dotenv(override=True)
 logger = logging.getLogger(__name__)
+INTRO = re.compile(r"^>off you go !\.\.\n>\n> .*\n\n")
 
-CONSENT_CSS = """
-#dr-consent, #dr-email-status { width: 100%; max-width: 820px; margin: 1rem auto 0 !important; }
-#dr-consent {
-    padding: 1rem !important;
-    background: var(--dr-surface) !important;
-    border: 1px solid var(--dr-border) !important;
-    border-radius: 12px !important;
-}
-#dr-email-yes { background: var(--dr-accent) !important; color: var(--dr-on-accent) !important; }
-"""
+
+class Manager(ResearchManager):
+    """Keeps the quick answer so it can be shown as its own card."""
+    quick = ""
+
+    async def quick_answer(self, query: str) -> str:
+        self.quick = await super().quick_answer(query)
+        return self.quick
 
 
 def status_pill(update: Update) -> str:
-    """Render a ResearchManager status line as a pill with a state dot."""
-    # Escape: error text can contain model output.
     text = html.escape(" ".join(update.status.split()))
     if update.trace_url:
-        url = html.escape(update.trace_url)
-        text += f' · <a href="{url}" target="_blank" rel="noopener">View trace</a>'
-
-    return (
-        f'<div class="dr-status dr-status-{update.kind}" role="status">'
-        f'<span class="dr-dot"></span><span>{text}</span></div>'
-    )
+        text += f' · <a href="{html.escape(update.trace_url)}" target="_blank" rel="noopener">View trace</a>'
+    return (f'<div class="dr-status dr-status-{update.kind}" role="status">'
+            f'<span class="dr-dot"></span><span>{text}</span></div>')
 
 
-def destination() -> str:
-    """Where a confirmed send goes, masked because the page may be public."""
-    if not USE_EMAIL:
-        return "the configured Pushover device"
-    name, _, domain = (EMAIL_ADDRESS or "").partition("@")
-    return f"{name[:2]}•••@{domain}" if domain else "the configured email address"
+def quote(words: list[str]) -> str:
+    if not words:
+        return ""
+    return ('<div class="dr-quick"><strong>Pulling the threads together</strong>'
+            f'<p>{html.escape(" ".join(words))}</p></div>\n\n')
 
 
-async def run(query: str):
-    """Outputs: article, finished report (for emailing), consent panel, email status."""
+async def run(query: str, history: list[str]):
+    """Outputs: article, report, cards, signup, email status, export text, download, history."""
     if not query.strip():
         gr.Warning("Type a research question first.")
-        yield gr.skip(), gr.skip(), gr.skip(), gr.skip()
+        yield (gr.skip(),) * 8
         return
-    async for update in ResearchManager().run(query):
-        yield (
-            f"{status_pill(update)}\n\n{update.report}",
-            update.data,
-            gr.update(visible=update.data is not None),
-            "",
-        )
+    history = [*history, query][-3:]
+    manager, queue = Manager(), asyncio.Queue()
 
+    async def produce():
+        async for update in manager.run(query):
+            queue.put_nowait(update)
 
-async def send(report: ReportData | None):
-    """Outputs: consent panel, finished report, email status. Runs only on an explicit yes."""
-    if report is None:  # already sent or declined
-        yield gr.skip(), gr.skip(), gr.skip()
-        return
-    yield gr.update(visible=False), None, "Sending email..."
+    def frame(body, data=None, export="", path=None):
+        shown = gr.update(visible=data is not None)
+        return body, data, shown, shown, "", export, path, history
+
+    task = asyncio.create_task(produce())
+    u, words_shown, chars_shown, last = None, 0, 0, ""
     try:
-        await ResearchManager().send_email(report)
-    except asyncio.TimeoutError:
-        yield gr.skip(), gr.skip(), "Email timed out (it may still arrive)."
-    except Exception as e:
-        logger.exception("Email failed")
-        yield gr.update(visible=True), report, f"Email failed ({type(e).__name__}). You can try again."
-    else:
-        yield gr.skip(), gr.skip(), "Email sent."
+        # Reveal text at a steady pace instead of in the bursts it arrives in.
+        while not (task.done() and queue.empty()):
+            while not queue.empty():
+                u = queue.get_nowait()
+            if u and u.kind != "busy":
+                break
+            if u:
+                words = manager.quick.split()
+                words_shown = min(len(words), words_shown + 2)
+                text = INTRO.sub("", u.report)
+                if u.status.startswith(("Writing", "Switching")):
+                    chars_shown = min(len(text), chars_shown + max(8, (len(text) - chars_shown) // 10))
+                    text = text[:chars_shown]
+                body = f"{status_pill(u)}\n\n{quote(words[:words_shown])}{text}"
+                if body != last:
+                    last = body
+                    yield frame(body)
+            await asyncio.sleep(0.06)
+        while not queue.empty():
+            u = queue.get_nowait()
+        if task.done():
+            task.result()
+    finally:
+        task.cancel()
+
+    pill, article = status_pill(u), INTRO.sub("", u.report)
+    if u.data is None:
+        yield frame(f"{pill}\n\n{quote(manager.quick.split())}{article}")
+        return
+    export = features.link_citations(u.data.markdown_report)
+    with tempfile.NamedTemporaryFile("w", suffix=".md", prefix="inquery-", delete=False,
+                                     encoding="utf-8") as f:
+        f.write(export)
+    yield frame(f"{pill}\n\n{quote(manager.quick.split())}{article}", u.data, export, f.name)
+    if manager.quick:
+        revised = await features.sharpen(manager.quick, u.data.short_summary)
+        for collapsed in (False, True):
+            card = features.brief_card(manager.quick, revised, u.data.markdown_report, collapsed)
+            yield (f"{pill}\n\n{card}\n\n{article}", *(gr.skip(),) * 7)
+            if not collapsed:
+                await asyncio.sleep(6)
 
 
-def decline():
-    return gr.update(visible=False), None, "Not sent. The article stays on this page."
+async def suggest(query: str, history: list[str]):
+    """Outputs: panel, note, editable suggestion, alternatives."""
+    hidden = (gr.update(visible=False), "", "", gr.update(choices=[], value=None))
+    if len(query.strip()) < 12:
+        return hidden
+    await asyncio.sleep(0.5)  # throttle; with always_last only the newest text runs next
+    r = await refine(query.strip(), history)
+    if r.refined_query == query.strip() and not r.suggestions:
+        return hidden
+    lines = []
+    if r.clarifying_question:
+        lines.append(html.escape(r.clarifying_question))
+    if r.refinements:
+        lines.append(f"You might wanna include: {html.escape(', '.join(r.refinements))}")
+    note = "\n\n".join(lines)
+    return (gr.update(visible=True), note, r.refined_query,
+            gr.update(choices=r.suggestions, value=None))
 
 
+def send(address, report):
+    if report is None:
+        return "Nothing to send yet."
+    return features.send_report(address, report.markdown_report)
 
 
 with gr.Blocks(title="Deep Research") as ui:
     gr.HTML(HEADER_HTML, padding=False)
-
     with gr.Row(elem_id="dr-search", elem_classes="dr-query-row", equal_height=True):
-        query_textbox = gr.Textbox(
-            placeholder="Type a research question...",
-            show_label=False,
-            container=False,
-            autofocus=True,
-            max_lines=1,
-            elem_id="dr-query",
-            scale=5,
-        )
+        query_box = gr.Textbox(placeholder="Type a research question...", show_label=False,
+                               container=False, autofocus=True, max_lines=1,
+                               elem_id="dr-query", scale=5)
         run_button = gr.Button("Run", variant="primary", elem_id="dr-run", scale=0)
 
+    with gr.Column(visible=False, elem_id="dr-refine") as panel:
+        note = gr.Markdown()
+        suggestion = gr.Textbox(show_label=False, container=False, interactive=True)
+        choices = gr.Radio([], show_label=False, container=False)
+        use = gr.Button("Use this query", size="sm", elem_id="dr-use", scale=0)
+
     gr.HTML('<div class="dr-examples-label">Try one</div>', padding=False)
-    # Plain buttons rather than gr.Examples, which cuts off long prompts.
-    # Both sets are rendered; CSS shows the one matching the active theme.
     with gr.Column(elem_id="dr-examples"):
         for theme_name, prompts in EXAMPLES.items():
             with gr.Row(elem_id=f"dr-examples-{theme_name}"):
                 for prompt in prompts:
                     gr.Button(prompt, elem_classes="dr-example", scale=0).click(
-                        lambda value=prompt: value,
-                        outputs=query_textbox,
-                        show_progress="hidden",
-                    )
+                        lambda value=prompt: value, outputs=query_box, show_progress="hidden")
 
-    # The status pill shows progress, so Gradio's loading overlay is hidden.
     report = gr.Markdown(elem_id="dr-report")
-
-    finished_report = gr.State(None)
-    with gr.Column(visible=False, elem_id="dr-consent") as consent:
-        gr.Markdown(f"Want your article to be mailed ? .. Just one click away.")
+    finished = gr.State(None)
+    history = gr.State([])
+    export_box = gr.Textbox(visible=False)
+    with gr.Column(visible=False) as cards:
+        with gr.Column(elem_id="dr-email"):
+            gr.Markdown("Want your article to be mailed ? .. Just one click away.")
+            address = gr.Textbox(placeholder="you@example.com", show_label=False, type="email")
+            with gr.Row():
+                email = gr.Button("Yes, email it", elem_id="dr-email-yes")
+                no = gr.Button("No, thanks")
+            email_status = gr.Markdown()
+        with gr.Column(elem_id="dr-save"):
+            gr.Markdown("Keep a copy of this run.")
+            with gr.Row():
+                download = gr.DownloadButton("Save run")
+                copy = gr.Button("Copy as Markdown")
+    with gr.Column(visible=False, elem_id="dr-signup") as signup:
+        gr.Markdown("Sign up to keep your history.")
         with gr.Row():
-            yes_button = gr.Button("Yes, email it", elem_id="dr-email-yes")
-            no_button = gr.Button("No, thanks")
-    email_status = gr.Markdown(elem_id="dr-email-status")
-
+            join = gr.Button("Sign up", size="sm")
+            close = gr.Button("Close", size="sm")
     gr.HTML(REMINDER_HTML, elem_id="dr-reminder", padding=False)
 
-    # The default limit is 1 per event, which leaves a second visitor waiting with no feedback.
-    gr.on(
-        [run_button.click, query_textbox.submit],
-        run,
-        inputs=query_textbox,
-        outputs=[report, finished_report, consent, email_status],
-        show_progress="hidden",
-        concurrency_limit=2,
-    )
-    email_outputs = [consent, finished_report, email_status]
-    yes_button.click(send, finished_report, email_outputs, show_progress="hidden")
-    no_button.click(decline, outputs=email_outputs, show_progress="hidden")
-
+    query_box.input(suggest, [query_box, history], [panel, note, suggestion, choices],
+                    trigger_mode="always_last", show_progress="hidden", concurrency_limit=2)
+    choices.input(lambda c: c, choices, suggestion)
+    use.click(lambda s: (s, gr.update(visible=False)), suggestion, [query_box, panel])
+    gr.on([run_button.click, query_box.submit], lambda: gr.update(visible=False), outputs=panel)
+    gr.on([run_button.click, query_box.submit], run, [query_box, history],
+          [report, finished, cards, signup, email_status, export_box, download, history],
+          show_progress="hidden", concurrency_limit=2)
+    email.click(send, [address, finished], email_status)
+    address.submit(send, [address, finished], email_status)
+    no.click(lambda: "Not sent. The article stays on this page.", outputs=email_status)
+    join.click(lambda: gr.Info("Accounts aren't available yet."))
+    close.click(lambda: gr.update(visible=False), outputs=signup)
+    copy.click(None, export_box, None, js="(t) => { navigator.clipboard.writeText(t); }")
 
 if __name__ == "__main__":
-    # Gradio 6 takes css/head in launch() rather than in gr.Blocks().
-    ui.launch(server_name="0.0.0.0", css=CSS + CONSENT_CSS, head=HEAD, theme=gr.themes.Base())
-    # test locally at this link- http://127.0.0.1:7860/
+    ui.launch(server_name="0.0.0.0", css=CSS + features.CSS, head=HEAD + features.HEAD,
+              theme=gr.themes.Base())
