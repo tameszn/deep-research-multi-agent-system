@@ -1,15 +1,18 @@
 import asyncio
 import html
 import logging
+import os
 import re
 import tempfile
 
 import gradio as gr
 from dotenv import load_dotenv
 
+import evidence_board
 import features
 from refiner_agent import refine
 from research_manager import ResearchManager, Update
+from search_agent import pack_sources
 from styles import CSS, EXAMPLES, HEAD, HEADER_HTML, REMINDER_HTML
 
 load_dotenv(override=True)
@@ -20,6 +23,18 @@ INTRO = re.compile(r"^>off you go !\.\.\n>\n> .*\n\n")
 class Manager(ResearchManager):
     """Keeps the quick answer so it can be shown as its own card."""
     quick = ""
+    batches: list = []
+
+    async def research(self, query, batches, quick):
+        self.batches = batches
+        async for update in super().research(query, batches, quick):
+            yield update
+
+    async def write_report(self, query, batches):
+        if os.getenv("FORCE_EVIDENCE"):  # preview the board without calling a writer
+            return
+        async for item in super().write_report(query, batches):
+            yield item
 
     async def quick_answer(self, query: str) -> str:
         self.quick = await super().quick_answer(query)
@@ -87,6 +102,13 @@ async def run(query: str, history: list[str]):
         task.cancel()
 
     pill, article = status_pill(u), INTRO.sub("", u.report)
+    if u.data is None and manager.batches:
+        sources, _ = pack_sources(manager.batches, 8000)
+        u.status = "The writer is unavailable, so here is the evidence itself"
+        u.kind = "done"
+        yield frame(f"{status_pill(u)}\n\n{quote(manager.quick.split())}"
+                    f"{evidence_board.board(query, sources)}")
+        return
     if u.data is None:
         yield frame(f"{pill}\n\n{quote(manager.quick.split())}{article}")
         return

@@ -117,6 +117,10 @@ CSS = """
 #dr-email, #dr-save { width: 100%; max-width: 820px; margin: .75rem auto 0 !important; padding: 1rem !important;
   background: var(--dr-surface) !important; border: 1px solid var(--dr-border); border-radius: 16px; }
 #dr-report { margin-bottom: 0 !important; }
+.dr-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; margin: 0 5px 1.25rem 0; }
+.dr-ev { background: var(--dr-surface); border: 2px solid #5F7F70; border-radius: 6px; box-shadow: 4px 4px 0 #2F4A3D;
+  padding: .75rem; font-size: .82rem; overflow-wrap: anywhere; }
+.dr-ev b { display: block; font-size: 1.3rem; }
 #dr-email-yes { background: var(--dr-accent) !important; color: var(--dr-on-accent) !important; }
 #dr-signup { position: fixed !important; left: 12px; bottom: 12px; z-index: 50; width: 30% !important;
   max-width: 280px; min-width: 200px !important; padding: .6rem !important; gap: .4rem !important;
