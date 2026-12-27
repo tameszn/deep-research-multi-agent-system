@@ -8,6 +8,7 @@ import tempfile
 import gradio as gr
 from dotenv import load_dotenv
 
+import accounts
 import evidence_board
 import features
 from refiner_agent import fallback, refine
@@ -207,6 +208,19 @@ with gr.Blocks(title="Deep Research") as ui:
         with gr.Row():
             join = gr.Button("Sign up", size="sm")
             close = gr.Button("Close", size="sm")
+    session = gr.State("")
+    with gr.Accordion("Account", open=False, visible=bool(accounts.URL)) as account:
+        user_email = gr.Textbox(label="Email", type="email")
+        password = gr.Textbox(label="Password", type="password")
+        with gr.Row():
+            login = gr.Button("Log in")
+            register = gr.Button("Sign up")
+        with gr.Row():
+            gr.Button("Continue with Google", link=accounts.oauth_url("google"), link_target="_self")
+            gr.Button("Continue with GitHub", link=accounts.oauth_url("github"), link_target="_self")
+        account_status = gr.Markdown()
+        show_history = gr.Button("Show my history")
+        saved = gr.Markdown()
     gr.HTML(REMINDER_HTML, elem_id="dr-reminder", padding=False)
 
     query_box.input(suggest, [query_box, history], [panel, note, suggestion, choices],
@@ -221,7 +235,16 @@ with gr.Blocks(title="Deep Research") as ui:
     email.click(send, [address, finished], email_status)
     address.submit(send, [address, finished], email_status)
     no.click(lambda: "Not sent. The article stays on this page.", outputs=email_status)
-    join.click(lambda: gr.Info("Accounts aren't available yet."))
+    join.click(lambda: (gr.update(open=True), gr.update(visible=False)), outputs=[account, signup])
+    login.click(accounts.log_in, [user_email, password], [session, account_status])
+    register.click(accounts.sign_up, [user_email, password], [session, account_status])
+    show_history.click(accounts.history, session, saved)
+    download.click(accounts.save, [session, query_box, finished], email_status)
+    oauth_token = gr.Textbox(visible=False)
+    ui.load(accounts.check_token, oauth_token, [session, account_status], js="""() => {
+        const t = new URLSearchParams(location.hash.slice(1)).get("access_token");
+        if (t) history.replaceState(null, "", location.pathname);
+        return t || ""; }""")
     close.click(lambda: gr.update(visible=False), outputs=signup)
     copy.click(None, export_box, None, js="(t) => { navigator.clipboard.writeText(t); }")
 
