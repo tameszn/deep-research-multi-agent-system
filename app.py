@@ -4,13 +4,18 @@ import logging
 import os
 import re
 import tempfile
+from contextvars import ContextVar
 
 import gradio as gr
 from dotenv import load_dotenv
 
+import account_page
 import accounts
+import auth_modal
 import evidence_board
 import features
+import metrics
+import research_manager
 from refiner_agent import fallback, refine
 from research_manager import ResearchManager, Update
 from search_agent import pack_sources
@@ -21,13 +26,29 @@ logger = logging.getLogger(__name__)
 INTRO = re.compile(r"^>off you go !\.\.\n>\n> .*\n\n")
 
 
+SEARCHES: ContextVar[list] = ContextVar("searches")
+_web_search = research_manager.web_search
+
+
+async def _counted_search(term: str):
+    if (box := SEARCHES.get(None)) is not None:
+        box[0] += 1
+    return await _web_search(term)
+
+
+research_manager.web_search = _counted_search
+
+
 class Manager(ResearchManager):
     """Keeps the quick answer so it can be shown as its own card."""
     quick = ""
     batches: list = []
+    count = (0,)
 
     async def research(self, query, batches, quick):
         self.batches = batches
+        self.count = [0]
+        SEARCHES.set(self.count)  # inherited by the search tasks
         async for update in super().research(query, batches, quick):
             yield update
 
@@ -57,7 +78,7 @@ def quote(words: list[str]) -> str:
             f'<p>{html.escape(" ".join(words))}</p></div>\n\n')
 
 
-async def run(query: str, history: list[str]):
+async def run(query: str, history: list[str], token: str = "", raw: str = ""):
     """Outputs: article, report, cards, signup, email status, export text, download, history."""
     if not query.strip():
         gr.Warning("Type a research question first.")
@@ -114,6 +135,16 @@ async def run(query: str, history: list[str]):
         u.status, u.kind = "We couldn't complete this research", "error"
         yield frame(f"{pill}\n\n{quote(manager.quick.split())}{article}")
         return
+    fetched = {s.url for batch in manager.batches for s in batch}
+    searches = manager.count[0]
+    m = metrics.compute(raw or query, query, u.data.markdown_report, fetched, searches)
+    pill = f"{pill}\n\n{metrics.strip(m, query)}"
+    if token:
+        try:
+            await asyncio.to_thread(accounts._call, "POST", "/rest/v1/searches", token,
+                                    json={"query": query[:500], "metrics": m})
+        except Exception:
+            logger.warning("Couldn't record this search", exc_info=True)
     export = features.link_citations(u.data.markdown_report)
     with tempfile.NamedTemporaryFile("w", suffix=".md", prefix="inquery-", delete=False,
                                      encoding="utf-8") as f:
@@ -165,7 +196,10 @@ def send(address, report):
 
 
 with gr.Blocks(title="Deep Research") as ui:
-    gr.HTML(HEADER_HTML, padding=False)
+    gr.HTML(HEADER_HTML.replace(
+        '<button type="button" id="dr-theme-toggle"',
+        '<button type="button" class="dr-login">Log in</button><button type="button" id="dr-theme-toggle"'),
+        padding=False)
     with gr.Row(elem_id="dr-search", elem_classes="dr-query-row", equal_height=True):
         query_box = gr.Textbox(placeholder="Type a research question...", show_label=False,
                                container=False, autofocus=True, max_lines=1,
@@ -186,6 +220,7 @@ with gr.Blocks(title="Deep Research") as ui:
                     gr.Button(prompt, elem_classes="dr-example", scale=0).click(
                         lambda value=prompt: value, outputs=query_box, show_progress="hidden")
 
+    star = gr.Button("☆", visible=False, elem_id="dr-star", scale=0)
     report = gr.Markdown(elem_id="dr-report")
     finished = gr.State(None)
     history = gr.State([])
@@ -206,48 +241,42 @@ with gr.Blocks(title="Deep Research") as ui:
     with gr.Column(visible=False, elem_id="dr-signup") as signup:
         gr.Markdown("Sign up to keep your history.")
         with gr.Row():
-            join = gr.Button("Sign up", size="sm")
+            join = gr.Button("Sign up", size="sm", elem_id="dr-join")
             close = gr.Button("Close", size="sm")
-    session = gr.State("")
-    with gr.Accordion("Account", open=False, visible=bool(accounts.URL)) as account:
-        user_email = gr.Textbox(label="Email", type="email")
-        password = gr.Textbox(label="Password", type="password")
-        with gr.Row():
-            login = gr.Button("Log in")
-            register = gr.Button("Sign up")
-        with gr.Row():
-            gr.Button("Continue with Google", link=accounts.oauth_url("google"), link_target="_self")
-            gr.Button("Continue with GitHub", link=accounts.oauth_url("github"), link_target="_self")
-        account_status = gr.Markdown()
-        show_history = gr.Button("Show my history")
-        saved = gr.Markdown()
     gr.HTML(REMINDER_HTML, elem_id="dr-reminder", padding=False)
 
     query_box.input(suggest, [query_box, history], [panel, note, suggestion, choices],
                     trigger_mode="always_last", show_progress="hidden", concurrency_limit=2)
     choices.input(lambda c: c, choices, suggestion)
-    use.click(lambda s: (s, gr.update(visible=False)), suggestion, [query_box, panel])
+    raw_query = gr.State("")
+    search_token = gr.Textbox(visible=False)
+    query_box.input(lambda: "", outputs=raw_query)
+    use.click(lambda q: q, query_box, raw_query).then(lambda s: (s, gr.update(visible=False)), suggestion, [query_box, panel])
     gr.on([run_button.click, query_box.submit], lambda: gr.update(visible=False), outputs=panel)
-    gr.on([run_button.click, query_box.submit], run, [query_box, history],
+    gr.on([run_button.click, query_box.submit], run, [query_box, history, search_token, raw_query],
           [report, finished, cards, signup, email_status, export_box, download, history],
-          show_progress="hidden", concurrency_limit=2
+          show_progress="hidden", concurrency_limit=2,
+          js="(q, h, t, r) => [q, h, window.drToken || '', r]"
           ).then(recover, [query_box, report], [panel, note, suggestion, choices], show_progress="hidden")
     email.click(send, [address, finished], email_status)
     address.submit(send, [address, finished], email_status)
     no.click(lambda: "Not sent. The article stays on this page.", outputs=email_status)
-    join.click(lambda: (gr.update(open=True), gr.update(visible=False)), outputs=[account, signup])
-    login.click(accounts.log_in, [user_email, password], [session, account_status])
-    register.click(accounts.sign_up, [user_email, password], [session, account_status])
-    show_history.click(accounts.history, session, saved)
-    download.click(accounts.save, [session, query_box, finished], email_status)
-    oauth_token = gr.Textbox(visible=False)
-    ui.load(accounts.check_token, oauth_token, [session, account_status], js="""() => {
-        const t = new URLSearchParams(location.hash.slice(1)).get("access_token");
-        if (t) history.replaceState(null, "", location.pathname);
-        return t || ""; }""")
+    token = gr.Textbox(visible=False)
+
+    def star_run(t, q, r):
+        message = accounts.save(t, q, r)
+        done = message.startswith("Saved")
+        if message and not done:
+            gr.Warning(message)
+        return gr.update(value="★" if done else "☆", interactive=not done)
+
+    finished.change(lambda r: gr.update(visible=r is not None, value="☆", interactive=True), finished, star)
+    star.click(star_run, [token, query_box, finished], star,
+               js="(t, q, r) => { if (!window.drToken) window.drOpen('signup'); return [window.drToken || '', q, r]; }")
     close.click(lambda: gr.update(visible=False), outputs=signup)
     copy.click(None, export_box, None, js="(t) => { navigator.clipboard.writeText(t); }")
 
 if __name__ == "__main__":
-    ui.launch(server_name="0.0.0.0", css=CSS + features.CSS, head=HEAD + features.HEAD,
+    ui.launch(server_name="0.0.0.0", css=CSS + features.CSS + auth_modal.CSS + account_page.CSS,
+              head=HEAD + features.HEAD + auth_modal.HEAD + account_page.HEAD,
               theme=gr.themes.Base())
